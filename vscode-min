@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+#
+# vscode-minimal - give VS Code a minimal layout: just the command/search
+# bar in the title area, plus a stripped-down editor (no tabs, activity bar,
+# status bar, minimap, breadcrumbs, ...).
+#
+# Usage:
+#   vscode-minimal           apply the minimal layout (keeps your other settings)
+#   vscode-minimal --tabs    same, but keep the editor tab bar visible
+#   vscode-minimal --reset   restore VS Code's default (empty) settings
+#
+# Every write is preceded by a timestamped backup of settings.json.
+
+set -euo pipefail
+
+readonly MINIMAL_SETTINGS='{
+    "window.titleBarStyle": "custom",
+    "window.commandCenter": true,
+    "window.menuBarVisibility": "hidden",
+    "window.enableMenuBarMnemonics": false,
+    "chat.agentsControl.enabled": "hidden",
+    "chat.titleBar.openInAgentsWindow.enabled": false,
+    "chat.titleBar.signIn.enabled": false,
+    "workbench.activityBar.location": "hidden",
+    "workbench.statusBar.visible": false,
+    "workbench.editor.showTabs": "none",
+    "workbench.editor.editorActionsLocation": "hidden",
+    "workbench.layoutControl.enabled": false,
+    "workbench.startupEditor": "none",
+    "breadcrumbs.enabled": false,
+    "editor.minimap.enabled": false,
+    "editor.lineNumbers": "on",
+    "editor.glyphMargin": false,
+    "editor.folding": false,
+    "editor.renderLineHighlight": "none",
+    "editor.stickyScroll.enabled": false,
+    "editor.guides.indentation": false,
+    "editor.scrollbar.vertical": "hidden",
+    "editor.scrollbar.horizontal": "hidden",
+    "editor.overviewRulerBorder": false,
+    "editor.hideCursorInOverviewRuler": true
+}'
+
+find_settings() {
+    local candidate
+    for candidate in \
+        "$HOME/.config/Code/User" \
+        "$HOME/.config/Code - OSS/User" \
+        "$HOME/.config/Code - Insiders/User" \
+        "$HOME/.config/VSCodium/User" \
+        "$HOME/.config/VSCodium - Insiders/User"
+    do
+        if [ -d "$candidate" ]; then
+            printf '%s/settings.json\n' "$candidate"
+            return
+        fi
+    done
+    printf '%s/settings.json\n' "$HOME/.config/Code/User"
+}
+
+SETTINGS_PATH="$(find_settings)"
+BACKUP=""
+
+backup_current() {
+    [ -f "$SETTINGS_PATH" ] || return 0
+
+    local stamp backup n
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    backup="${SETTINGS_PATH}.bak-${stamp}"
+    n=1
+    while [ -e "$backup" ]; do
+        backup="${SETTINGS_PATH}.bak-${stamp}-${n}"
+        n=$((n + 1))
+    done
+
+    cp -p -- "$SETTINGS_PATH" "$backup"
+    BACKUP="$backup"
+}
+
+apply_minimal() {
+    mkdir -p -- "$(dirname -- "$SETTINGS_PATH")"
+
+    local merged
+    merged="$(env MINIMAL_SETTINGS="$MINIMAL_SETTINGS" KEEP_TABS="$KEEP_TABS" python3 - "$SETTINGS_PATH" <<'PY'
+import json
+import os
+import sys
+
+path = sys.argv[1]
+overrides = json.loads(os.environ["MINIMAL_SETTINGS"])
+if os.environ.get("KEEP_TABS") == "1":
+    overrides["workbench.editor.showTabs"] = "multiple"
+
+try:
+    with open(path, encoding="utf-8") as fh:
+        raw = fh.read().strip()
+except FileNotFoundError:
+    raw = ""
+
+if raw:
+    try:
+        settings = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        sys.exit(f"error: {path} is not valid JSON ({exc}); fix or move it, then retry")
+else:
+    settings = {}
+
+if not isinstance(settings, dict):
+    sys.exit(f"error: {path} does not contain a JSON object")
+
+settings.update(overrides)
+print(json.dumps(settings, indent=4, ensure_ascii=False))
+PY
+)" || exit 1
+
+    backup_current
+    printf '%s\n' "$merged" > "${SETTINGS_PATH}.tmp"
+    mv -- "${SETTINGS_PATH}.tmp" "$SETTINGS_PATH"
+
+    printf 'Minimal layout applied to %s\n' "$SETTINGS_PATH"
+    if [ -n "$BACKUP" ]; then
+        printf 'Previous settings backed up to %s\n' "$BACKUP"
+    fi
+    if [ "$KEEP_TABS" -eq 1 ]; then
+        printf 'Editor tabs kept visible.\n'
+    fi
+    printf 'Search/command bar: click it, or press Ctrl+P (files) / Ctrl+Shift+P (commands).\n'
+    printf 'Undo with: %s --reset\n' "$(basename -- "$0")"
+}
+
+reset_settings() {
+    mkdir -p -- "$(dirname -- "$SETTINGS_PATH")"
+
+    backup_current
+    printf '{}\n' > "${SETTINGS_PATH}.tmp"
+    mv -- "${SETTINGS_PATH}.tmp" "$SETTINGS_PATH"
+
+    printf 'VS Code settings reset to defaults: %s\n' "$SETTINGS_PATH"
+    if [ -n "$BACKUP" ]; then
+        printf 'Previous settings backed up to %s\n' "$BACKUP"
+    fi
+}
+
+usage() {
+    cat <<EOF
+Usage: $(basename -- "$0") [--tabs] [--reset]
+
+  (no flag)   Apply a minimal VS Code layout: only the search/command bar
+              stays at the top, with a stripped-down editor. Other settings
+              (theme, fonts, ...) are kept and the file is backed up first.
+  --tabs      Keep the editor tab bar visible (tabs are hidden by default).
+  --reset     Restore VS Code's default settings ({}), after backing up the
+              current file.
+  -h, --help  Show this help.
+EOF
+}
+
+KEEP_TABS=0
+RESET=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --tabs|--keep-tabs|-t)
+            KEEP_TABS=1
+            ;;
+        --reset|-r)
+            RESET=1
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s\n\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+if [ "$RESET" -eq 1 ]; then
+    if [ "$KEEP_TABS" -eq 1 ]; then
+        printf 'error: --tabs cannot be combined with --reset\n' >&2
+        exit 2
+    fi
+    reset_settings
+else
+    apply_minimal
+fi
